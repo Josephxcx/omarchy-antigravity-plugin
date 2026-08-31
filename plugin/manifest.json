@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "joseph.pi-usage",
+  "name": "Pi Usage",
+  "version": "1.0.0",
+  "author": "Joseph",
+  "description": "Displays Pi / Google AI Pro model usage quotas, progress bars, and countdowns",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Pi Usage",
+    "description": "Shows Pi / Google AI Pro model usage quotas",
+    "category": "AI",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

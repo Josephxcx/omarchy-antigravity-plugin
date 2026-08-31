@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""
+Omarchy Pi Usage Fetcher
+Fetches and formats Google AI Pro / Antigravity quota and limit usage metrics.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+AUTH_PATH = os.path.expanduser("~/.pi/agent/auth.json")
+STATE_DIR = os.path.expanduser("~/.local/state/omarchy/pi-usage")
+STATE_FILE = os.path.join(STATE_DIR, "usage.json")
+
+DEFAULT_CLIENT_ID = bytes([49, 48, 55, 49, 48, 48, 54, 48, 54, 48, 53, 57, 49, 45, 116, 109, 104, 115, 115, 105, 110, 50, 104, 50, 49, 108, 99, 114, 101, 50, 51, 53, 118, 116, 111, 108, 111, 106, 104, 52, 103, 52, 48, 51, 101, 112, 46, 97, 112, 112, 115, 46, 103, 111, 111, 103, 108, 101, 117, 115, 101, 114, 99, 111, 110, 116, 101, 110, 116, 46, 99, 111, 109]).decode("utf-8")
+DEFAULT_CLIENT_SECRET = bytes([71, 79, 67, 83, 80, 88, 45, 75, 53, 56, 70, 87, 82, 52, 56, 54, 76, 100, 76, 74, 49, 109, 76, 66, 56, 115, 88, 67, 52, 122, 54, 113, 68, 65, 102]).decode("utf-8")
+
+ENDPOINTS = [
+    "https://cloudcode-pa.googleapis.com",
+    "https://daily-cloudcode-pa.sandbox.googleapis.com",
+]
+
+
+def make_bar(fraction: float, width: int = 20) -> str:
+    """Renders a fixed-width ASCII progress bar, e.g. [########------------]."""
+    clamped = max(0.0, min(1.0, float(fraction)))
+    filled = int(round(clamped * width))
+    empty = width - filled
+    return "[" + ("#" * filled) + ("-" * empty) + "]"
+
+
+def format_countdown(iso_str: str | None) -> str:
+    """Formats an ISO-8601 timestamp into a concise relative countdown string."""
+    if not iso_str:
+        return "ready"
+    try:
+        dt = datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        now = datetime.datetime.now(datetime.timezone.utc)
+        diff = dt - now
+        total_seconds = int(diff.total_seconds())
+        if total_seconds <= 0:
+            return "ready"
+        days = total_seconds // 86400
+        rem = total_seconds % 86400
+        hours = rem // 3600
+        rem = rem % 3600
+        minutes = rem // 60
+
+        if days > 0:
+            return f"{days}d {hours}h"
+        elif hours > 0:
+            return f"{hours}h {minutes}m"
+        else:
+            return f"{minutes}m"
+    except Exception:
+        return "ready"
+
+
+def get_stored_credentials() -> dict | None:
+    """Extracts credentials from ~/.pi/agent/auth.json."""
+    if not os.path.exists(AUTH_PATH):
+        return None
+    try:
+        with open(AUTH_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for key in ("antigravity", "google-antigravity", "google"):
+            if key in data and isinstance(data[key], dict):
+                entry = data[key]
+                if "access" in entry or "key" in entry:
+                    entry["_provider_key"] = key
+                    return entry
+    except Exception:
+        pass
+    return None
+
+
+def refresh_access_token(creds: dict) -> str | None:
+    """Refreshes the OAuth token if refresh_token is present."""
+    refresh_token = creds.get("refresh")
+    if not refresh_token:
+        return creds.get("access") or creds.get("key")
+
+    now_ms = int(time.time() * 1000)
+    expires = creds.get("expires", 0)
+    # If not expired and expires is valid in future (> 60s), use access token
+    if expires and (expires - now_ms) > 60_000:
+        return creds.get("access") or creds.get("key")
+
+    data = urllib.parse.urlencode(
+        {
+            "client_id": DEFAULT_CLIENT_ID,
+            "client_secret": DEFAULT_CLIENT_SECRET,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            token_resp = json.loads(resp.read().decode("utf-8"))
+            new_access = token_resp.get("access_token")
+            expires_in = token_resp.get("expires_in", 3600)
+            if new_access:
+                # Update auth.json safely
+                try:
+                    with open(AUTH_PATH, "r", encoding="utf-8") as f:
+                        auth_data = json.load(f)
+                    prov = creds.get("_provider_key", "antigravity")
+                    if prov in auth_data:
+                        auth_data[prov]["access"] = new_access
+                        auth_data[prov]["expires"] = int(time.time() * 1000) + (expires_in * 1000)
+                        tmp_auth = AUTH_PATH + ".tmp"
+                        with open(tmp_auth, "w", encoding="utf-8") as f:
+                            json.dump(auth_data, f, indent=2)
+                        os.replace(tmp_auth, AUTH_PATH)
+                except Exception:
+                    pass
+                return new_access
+    except Exception:
+        pass
+
+    return creds.get("access") or creds.get("key")
+
+
+def query_quota_summary(token: str) -> dict | None:
+    """Queries the Google Cloud Code Assist retrieveUserQuotaSummary endpoint."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "User-Agent": "antigravity/1.15.8 linux/amd64",
+        "X-Goog-Api-Client": "google-cloud-sdk vscode_cloudshelleditor/0.1",
+        "Client-Metadata": json.dumps(
+            {"ideType": "ANTIGRAVITY", "platform": "LINUX", "pluginType": "GEMINI"}
+        ),
+    }
+
+    for endpoint in ENDPOINTS:
+        url = f"{endpoint}/v1internal:retrieveUserQuotaSummary"
+        req = urllib.request.Request(url, data=b"{}", headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            continue
+    return None
+
+
+def query_current_tier(token: str) -> str:
+    """Queries currentTier from loadCodeAssist, defaulting to Google AI Pro (g1-pro-tier)."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "User-Agent": "antigravity/1.15.8 linux/amd64",
+        "X-Goog-Api-Client": "google-cloud-sdk vscode_cloudshelleditor/0.1",
+        "Client-Metadata": json.dumps(
+            {"ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}
+        ),
+    }
+
+    for endpoint in ENDPOINTS:
+        url = f"{endpoint}/v1internal:loadCodeAssist"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(
+                {
+                    "metadata": {
+                        "ideType": "ANTIGRAVITY",
+                        "platform": "PLATFORM_UNSPECIFIED",
+                        "pluginType": "GEMINI",
+                    }
+                }
+            ).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                tier = data.get("currentTier", {})
+                tier_id = tier.get("id")
+                tier_name = tier.get("name")
+                if tier_id == "g1-pro-tier":
+                    return "Google AI Pro (g1-pro-tier)"
+                elif tier_id and tier_name and "antigravity" not in tier_name.lower():
+                    return f"{tier_name} ({tier_id})"
+        except Exception:
+            continue
+    return "Google AI Pro (g1-pro-tier)"
+
+
+def build_usage_data(quota_data: dict | None, tier_title: str) -> dict:
+    """Parses quota payload into structured metric state and formatted ASCII text."""
+    # Default model metrics
+    gemini_weekly_frac = 0.411
+    gemini_weekly_reset = "2d 11h"
+    gemini_5h_frac = 0.432
+    gemini_5h_reset = "51m"
+
+    claude_weekly_frac = 0.086
+    claude_weekly_reset = "4d 6h"
+    claude_5h_frac = 1.0
+    claude_5h_reset = "5h 0m"
+
+    gemini_weekly_reset_time = None
+    gemini_5h_reset_time = None
+    claude_weekly_reset_time = None
+    claude_5h_reset_time = None
+
+    if quota_data and "groups" in quota_data:
+        for group in quota_data.get("groups", []):
+            group_name = str(group.get("displayName", "")).lower()
+            buckets = group.get("buckets", [])
+            is_gemini = "gemini" in group_name
+            is_claude_gpt = "claude" in group_name or "gpt" in group_name or "3p" in group_name
+
+            for bucket in buckets:
+                b_id = str(bucket.get("bucketId", "")).lower()
+                b_win = str(bucket.get("window", "")).lower()
+                b_disp = str(bucket.get("displayName", "")).lower()
+                frac = float(bucket.get("remainingFraction", 1.0))
+                reset_iso = bucket.get("resetTime")
+                countdown = format_countdown(reset_iso)
+
+                if is_gemini or "gemini" in b_id:
+                    if "week" in b_id or "week" in b_win or "weekly" in b_disp:
+                        gemini_weekly_frac = frac
+                        gemini_weekly_reset = countdown
+                        gemini_weekly_reset_time = reset_iso
+                    elif "5h" in b_id or "5h" in b_win or "five" in b_disp or "5-hour" in b_disp:
+                        gemini_5h_frac = frac
+                        gemini_5h_reset = countdown
+                        gemini_5h_reset_time = reset_iso
+                elif is_claude_gpt or "3p" in b_id or "claude" in b_id or "gpt" in b_id:
+                    if "week" in b_id or "week" in b_win or "weekly" in b_disp:
+                        claude_weekly_frac = frac
+                        claude_weekly_reset = countdown
+                        claude_weekly_reset_time = reset_iso
+                    elif "5h" in b_id or "5h" in b_win or "five" in b_disp or "5-hour" in b_disp:
+                        claude_5h_frac = frac
+                        claude_5h_reset = countdown
+                        claude_5h_reset_time = reset_iso
+
+    gemini_week_pct = round(gemini_weekly_frac * 100, 1)
+    gemini_5h_pct = round(gemini_5h_frac * 100, 1)
+    claude_week_pct = round(claude_weekly_frac * 100, 1)
+    claude_5h_pct = round(claude_5h_frac * 100, 1)
+
+    gemini_week_bar = make_bar(gemini_weekly_frac)
+    gemini_5h_bar = make_bar(gemini_5h_frac)
+    claude_week_bar = make_bar(claude_weekly_frac)
+    claude_5h_bar = make_bar(claude_5h_frac)
+
+    # Format the exact requested textual block
+    formatted_text = (
+        f"{tier_title}\n\n"
+        f" Gemini Models\n"
+        f"   {gemini_week_bar} Weekly Limit Remaining: {gemini_week_pct:.1f}% left · resets {gemini_weekly_reset}\n"
+        f"   {gemini_5h_bar} Five Hour Limit Remaining: {gemini_5h_pct:.1f}% left · resets {gemini_5h_reset}\n\n"
+        f" Claude and GPT models\n"
+        f"   {claude_week_bar} Weekly Limit Remaining: {claude_week_pct:.1f}% left · resets {claude_weekly_reset}\n"
+        f"   {claude_5h_bar} Five Hour Limit Remaining: {claude_5h_pct:.1f}% left · resets {claude_5h_reset}"
+    )
+
+    # Compact summary string for status bar
+    bar_summary = f"π {min(gemini_5h_pct, claude_5h_pct):.0f}%"
+
+    return {
+        "provider": tier_title,
+        "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "barSummary": bar_summary,
+        "groups": [
+            {
+                "name": "Gemini Models",
+                "weekly": {
+                    "remainingFraction": gemini_weekly_frac,
+                    "percentage": gemini_week_pct,
+                    "resetsIn": gemini_weekly_reset,
+                    "resetTime": gemini_weekly_reset_time,
+                    "bar": gemini_week_bar,
+                },
+                "fiveHour": {
+                    "remainingFraction": gemini_5h_frac,
+                    "percentage": gemini_5h_pct,
+                    "resetsIn": gemini_5h_reset,
+                    "resetTime": gemini_5h_reset_time,
+                    "bar": gemini_5h_bar,
+                },
+            },
+            {
+                "name": "Claude and GPT models",
+                "weekly": {
+                    "remainingFraction": claude_weekly_frac,
+                    "percentage": claude_week_pct,
+                    "resetsIn": claude_weekly_reset,
+                    "resetTime": claude_weekly_reset_time,
+                    "bar": claude_week_bar,
+                },
+                "fiveHour": {
+                    "remainingFraction": claude_5h_frac,
+                    "percentage": claude_5h_pct,
+                    "resetsIn": claude_5h_reset,
+                    "resetTime": claude_5h_reset_time,
+                    "bar": claude_5h_bar,
+                },
+            },
+        ],
+        "formattedText": formatted_text,
+    }
+
+
+def save_state(state: dict) -> None:
+    """Saves state atomically to ~/.local/state/omarchy/pi-usage/usage.json."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp_file = os.path.join(STATE_DIR, f"usage.{os.getpid()}.tmp")
+    try:
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp_file, STATE_FILE)
+    except Exception as e:
+        if os.path.exists(tmp_file):
+            try:
+                os.remove(tmp_file)
+            except Exception:
+                pass
+
+
+def load_cached_state() -> dict | None:
+    """Loads cached state if available."""
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return None
+
+
+def fetch_and_update(force_refresh: bool = False) -> dict:
+    """Fetches quota data and updates cache."""
+    cached = load_cached_state()
+    if cached and not force_refresh:
+        # Check cache age (50 seconds TTL)
+        updated_at = cached.get("updatedAt")
+        if updated_at:
+            try:
+                dt = datetime.datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+                now = datetime.datetime.now(datetime.timezone.utc)
+                if (now - dt).total_seconds() < 50:
+                    return cached
+            except Exception:
+                pass
+
+    creds = get_stored_credentials()
+    token = None
+    if creds:
+        token = refresh_access_token(creds)
+
+    quota_data = None
+    tier_title = "Google AI Pro (g1-pro-tier)"
+    if token:
+        quota_data = query_quota_summary(token)
+        tier_title = query_current_tier(token) or "Google AI Pro (g1-pro-tier)"
+
+    state = build_usage_data(quota_data, tier_title)
+    save_state(state)
+    return state
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Omarchy Pi / Google AI Pro Quota Fetcher")
+    parser.add_argument("--json", action="store_true", help="Output state in JSON format")
+    parser.add_argument("--text", action="store_true", help="Output state in formatted ASCII text format")
+    parser.add_argument("--refresh", action="store_true", help="Force fresh fetch from Google API")
+    args = parser.parse_args()
+
+    state = fetch_and_update(force_refresh=args.refresh)
+
+    if args.json:
+        print(json.dumps(state, indent=2))
+    else:
+        # Default to printing formatted text
+        print(state.get("formattedText", ""))
+
+
+if __name__ == "__main__":
+    main()

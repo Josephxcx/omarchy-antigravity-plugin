@@ -5,21 +5,23 @@ echo "Installing Omarchy Antigravity (Pi) Usage Plugin..."
 
 PLUGIN_DIR="$HOME/.config/omarchy/plugins/joseph.pi-usage"
 BIN_DIR="$HOME/.local/bin"
+REPO_RAW="https://raw.githubusercontent.com/Josephxcx/omarchy-antigravity-plugin/master"
 
-# Create directories
-mkdir -p "$PLUGIN_DIR"
-mkdir -p "$BIN_DIR"
+mkdir -p "$PLUGIN_DIR" "$BIN_DIR"
 
-# Install Plugin UI
-echo "Copying QML plugin files to $PLUGIN_DIR..."
-cp -r plugin/* "$PLUGIN_DIR/"
+if [ -d "plugin" ] && [ -d "bin" ]; then
+    echo "Installing from local repository..."
+    cp -r plugin/* "$PLUGIN_DIR/"
+    cp bin/omarchy-pi-usage-fetch "$BIN_DIR/"
+else
+    echo "Downloading files from GitHub..."
+    curl -fsSL "$REPO_RAW/plugin/BarWidget.qml" -o "$PLUGIN_DIR/BarWidget.qml"
+    curl -fsSL "$REPO_RAW/plugin/Panel.qml" -o "$PLUGIN_DIR/Panel.qml"
+    curl -fsSL "$REPO_RAW/plugin/manifest.json" -o "$PLUGIN_DIR/manifest.json"
+    curl -fsSL "$REPO_RAW/bin/omarchy-pi-usage-fetch" -o "$BIN_DIR/omarchy-pi-usage-fetch"
+fi
 
-# Install Backend Fetcher
-echo "Copying backend fetcher to $BIN_DIR..."
-cp bin/omarchy-pi-usage-fetch "$BIN_DIR/"
 chmod +x "$BIN_DIR/omarchy-pi-usage-fetch"
-
-# Create symlink if desired (matches original setup)
 ln -sf "$BIN_DIR/omarchy-pi-usage-fetch" "$BIN_DIR/omarchy-pi-usage"
 
 echo "Installation complete!"

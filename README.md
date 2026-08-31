@@ -13,10 +13,15 @@ It fetches data directly from Google Cloud Code Assist REST API endpoints (using
 
 Run the provided installation script:
 
+**One-line installation (no git clone required):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/Josephxcx/omarchy-antigravity-plugin/master/install.sh | bash
+```
+
+**Manual Installation (via Git):**
 ```bash
 git clone https://github.com/Josephxcx/omarchy-antigravity-plugin.git
 cd omarchy-antigravity-plugin
-chmod +x install.sh
 ./install.sh
 ```
 
